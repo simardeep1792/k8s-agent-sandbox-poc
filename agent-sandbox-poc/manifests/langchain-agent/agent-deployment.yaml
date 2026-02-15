@@ -1,0 +1,187 @@
+apiVersion: agents.x-k8s.io/v1alpha1
+kind: Sandbox
+metadata:
+  name: langchain-agent-sandbox
+  labels:
+    app.kubernetes.io/name: agent-sandbox
+    app.kubernetes.io/component: langchain
+spec:
+  podTemplate:
+    metadata:
+      labels:
+        component: langchain
+    spec:
+      containers:
+      - name: coding-agent
+        image: python:3.13-slim
+        command: ["/bin/bash"]
+        args: ["-c", "pip install transformers torch langchain && python /app/agent.py"]
+        tty: true
+        stdin: true
+        env:
+        - name: PYTHONPATH
+          value: "/app"
+        - name: MODEL_CACHE_DIR
+          value: "/models"
+        resources:
+          requests:
+            memory: "2Gi"
+            cpu: "1000m"
+          limits:
+            memory: "8Gi"
+            cpu: "4000m"
+        volumeMounts:
+        - name: model-cache
+          mountPath: /models
+        - name: workspace
+          mountPath: /workspace
+        - name: agent-code
+          mountPath: /app
+      initContainers:
+      - name: model-downloader
+        image: python:3.13-slim
+        command: ["/bin/bash"]
+        args: 
+        - -c
+        - |
+          pip install transformers torch && \
+          python /init/init.py
+        volumeMounts:
+        - name: model-cache
+          mountPath: /models
+        - name: init-script
+          mountPath: /init
+        resources:
+          requests:
+            memory: "1Gi"
+            cpu: "500m"
+          limits:
+            memory: "4Gi"
+            cpu: "2000m"
+      volumes:
+      - name: init-script
+        configMap:
+          name: langchain-init-script
+      - name: agent-code
+        configMap:
+          name: langchain-agent-code
+      - name: model-cache
+        persistentVolumeClaim:
+          claimName: model-cache-pvc-langchain-agent-sandbox
+      - name: workspace
+        persistentVolumeClaim:
+          claimName: langchain-workspace-pvc-langchain-agent-sandbox
+  volumeClaimTemplates:
+  - metadata:
+      name: model-cache-pvc
+    spec:
+      accessModes: ["ReadWriteOnce"]
+      resources:
+        requests:
+          storage: 10Gi
+  - metadata:
+      name: langchain-workspace-pvc
+    spec:
+      accessModes: ["ReadWriteOnce"]
+      resources:
+        requests:
+          storage: 5Gi
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: langchain-agent-code
+  labels:
+    app.kubernetes.io/name: agent-sandbox
+    app.kubernetes.io/component: langchain
+data:
+  agent.py: |
+    import os
+    import sys
+    import subprocess
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+    
+    class CodingAgent:
+        def __init__(self):
+            self.model_name = "Salesforce/codegen-350M-mono"
+            self.cache_dir = "/models"
+            self.workspace = "/workspace"
+            self.max_retries = 3
+            
+            print("Loading model...")
+            self.tokenizer = AutoTokenizer.from_pretrained(
+                self.model_name, 
+                cache_dir=self.cache_dir
+            )
+            self.model = AutoModelForCausalLM.from_pretrained(
+                self.model_name,
+                cache_dir=self.cache_dir
+            )
+            print("Model loaded successfully!")
+        
+        def generate_code(self, prompt):
+            inputs = self.tokenizer.encode(prompt, return_tensors="pt")
+            outputs = self.model.generate(
+                inputs,
+                max_length=200,
+                temperature=0.7,
+                do_sample=True,
+                pad_token_id=self.tokenizer.eos_token_id
+            )
+            code = self.tokenizer.decode(outputs[0], skip_special_tokens=True)
+            return code[len(prompt):].strip()
+        
+        def execute_code(self, code):
+            try:
+                filepath = f"{self.workspace}/generated_code.py"
+                with open(filepath, 'w') as f:
+                    f.write(code)
+                
+                result = subprocess.run(
+                    ["python", filepath],
+                    capture_output=True,
+                    text=True,
+                    timeout=30
+                )
+                
+                if result.returncode == 0:
+                    return True, result.stdout
+                else:
+                    return False, result.stderr
+            except Exception as e:
+                return False, str(e)
+        
+        def run(self):
+            print("Coding Agent Ready! Enter your coding tasks:")
+            while True:
+                try:
+                    user_input = input("You: ").strip()
+                    if user_input.lower() in ['exit', 'quit']:
+                        break
+                    
+                    prompt = f"# Task: {user_input}\n# Python code:\n"
+                    
+                    for attempt in range(self.max_retries):
+                        print(f"Generating code (attempt {attempt + 1})...")
+                        code = self.generate_code(prompt)
+                        print(f"Generated code:\n{code}")
+                        
+                        success, output = self.execute_code(code)
+                        if success:
+                            print(f"Execution successful:\n{output}")
+                            break
+                        else:
+                            print(f"Execution failed: {output}")
+                            if attempt < self.max_retries - 1:
+                                prompt += f"\n# Previous attempt failed with error: {output}\n# Corrected code:\n"
+                    
+                except KeyboardInterrupt:
+                    print("\nGoodbye!")
+                    break
+                except Exception as e:
+                    print(f"Error: {e}")
+    
+    if __name__ == "__main__":
+        agent = CodingAgent()
+        agent.run()

@@ -1,0 +1,69 @@
+apiVersion: agents.x-k8s.io/v1alpha1
+kind: Sandbox
+metadata:
+  name: vscode-sandbox
+  labels:
+    app.kubernetes.io/name: agent-sandbox
+    app.kubernetes.io/component: vscode
+spec:
+  podTemplate:
+    metadata:
+      labels:
+        component: vscode
+    spec:
+      containers:
+      - name: code-server
+        image: codercom/code-server:latest
+        command: ["code-server"]
+        args: 
+        - "--bind-addr=0.0.0.0:8080"
+        - "--auth=password"
+        - "--password=agent-sandbox-2024"
+        - "/workspace"
+        ports:
+        - containerPort: 8080
+          name: http
+        env:
+        - name: PASSWORD
+          value: "agent-sandbox-2024"
+        resources:
+          requests:
+            memory: "1Gi"
+            cpu: "500m"
+          limits:
+            memory: "4Gi"
+            cpu: "2000m"
+        volumeMounts:
+        - name: workspace
+          mountPath: /workspace
+        - name: config
+          mountPath: /home/coder/.config
+      initContainers:
+      - name: setup-workspace
+        image: alpine/git:latest
+        command: ["/bin/sh"]
+        args: 
+        - -c
+        - |
+          apk add --no-cache curl && \
+          mkdir -p /workspace/projects && \
+          echo 'Welcome to Agent Sandbox VSCode Environment' > /workspace/README.md && \
+          curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg | gpg --dearmor -o /usr/share/keyrings/githubcli-archive-keyring.gpg && \
+          echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | tee /etc/apt/sources.list.d/github-cli.list > /dev/null
+        volumeMounts:
+        - name: workspace
+          mountPath: /workspace
+      volumes:
+      - name: workspace
+        persistentVolumeClaim:
+          claimName: vscode-pvc-vscode-sandbox
+      - name: config
+        emptyDir: {}
+  volumeClaimTemplates:
+  - metadata:
+      name: vscode-pvc
+    spec:
+      accessModes: ["ReadWriteOnce"]
+      resources:
+        requests:
+          storage: 20Gi
